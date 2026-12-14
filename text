@@ -1,0 +1,14 @@
+ResilientX/
+│
+├── cmd/
+│   └── node/
+│       └── main.go
+│
+├── internal/
+│   ├── cache/
+│   │   └── cache.go
+│   │
+│   └── api/
+│       └── handler.go
+│
+└── go.mod
