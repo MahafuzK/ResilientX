@@ -10,23 +10,22 @@ import (
 )
 
 func main() {
-
-	// Create cache
+	// Create cache instance
 	c := cache.NewCache()
 
 	// Create HTTP handler
 	handler := api.NewHandler(c)
 
-	// Start server
-	log.Println("ResilientX node running on port 8080")
-
+	// Read port from environment variable
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
 	}
 
-	err := http.ListenAndServe(":"+port, handler)
+	// Start cache node
+	log.Println("ResilientX node running on port", port)
 
+	err := http.ListenAndServe(":"+port, handler)
 	if err != nil {
 		log.Fatal(err)
 	}

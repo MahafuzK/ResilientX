@@ -89,11 +89,12 @@ func TestHashRing(t *testing.T) {
 
 		newNode := ring.GetNode(key)
 
-		if newNode == "localhost:8081" {
+		switch newNode {
+		case "localhost:8081":
 			movedToNewNode++
-		} else if newNode == oldNode {
+		case oldNode:
 			unchangedAfterAdd++
-		} else {
+		default:
 			t.Errorf(
 				"Key %s moved unnecessarily: %s -> %s",
 				key, oldNode, newNode,
