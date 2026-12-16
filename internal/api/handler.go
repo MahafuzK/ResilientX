@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"resilientx/internal/cache"
@@ -51,6 +52,23 @@ func NewHandler(c *cache.Cache) http.Handler {
 		c.Delete(key)
 
 		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("OK"))
+	})
+
+	mux.HandleFunc("GET /internal/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		snapshot := c.GetAll()
+
+		w.Header().Set("Content-Type", "application/json")
+
+		if err := json.NewEncoder(w).Encode(snapshot); err != nil {
+			http.Error(w, "Failed to encode cache snapshot",
+				http.StatusInternalServerError)
+			return
+		}
 	})
 
 	return mux

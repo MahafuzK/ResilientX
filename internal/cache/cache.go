@@ -34,3 +34,16 @@ func (c *Cache) Delete(key string) {
 
 	delete(c.data, key)
 }
+
+func (c *Cache) GetAll() map[string]string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	snapshot := make(map[string]string, len(c.data))
+
+	for key, value := range c.data {
+		snapshot[key] = value
+	}
+
+	return snapshot
+}
