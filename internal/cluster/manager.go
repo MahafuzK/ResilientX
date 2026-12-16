@@ -32,6 +32,7 @@ func NewManager(nodes []string, replicas int) *Manager {
 	if replicas < 1 {
 		replicas = 1
 	}
+
 	if replicas > len(nodes) {
 		replicas = len(nodes)
 	}
@@ -55,7 +56,6 @@ func NewManager(nodes []string, replicas int) *Manager {
 	return m
 }
 
-// Check whether a node is healthy.
 func (m *Manager) isHealthy(node string) bool {
 	m.healthMu.RLock()
 	defer m.healthMu.RUnlock()
@@ -63,7 +63,7 @@ func (m *Manager) isHealthy(node string) bool {
 	return m.health[node]
 }
 
-// Periodically check node health.
+// Periodic health monitoring.
 func (m *Manager) startHealthChecks() {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -76,7 +76,7 @@ func (m *Manager) startHealthChecks() {
 	}
 }
 
-// Check every registered node.
+// Check health of all registered nodes.
 func (m *Manager) checkNodes() {
 	for _, node := range m.nodes {
 		healthURL := "http://" + node + "/health"
@@ -99,8 +99,6 @@ func (m *Manager) checkNodes() {
 		if wasHealthy != isHealthy {
 			if isHealthy {
 				log.Println("Node recovered:", node)
-
-				// Restore missing replica data.
 				go m.recoverNode(node)
 			} else {
 				log.Println("Node unhealthy:", node)
@@ -113,24 +111,29 @@ func (m *Manager) checkNodes() {
 func (m *Manager) getHealthyNodes(key string, count int) []string {
 	candidates := m.ring.GetNodes(key, len(m.nodes))
 
-	selected := make([]string, 0, count)
+	healthyNodes := make([]string, 0, count)
+
+	m.healthMu.RLock()
+	defer m.healthMu.RUnlock()
 
 	for _, node := range candidates {
-		if m.isHealthy(node) {
-			selected = append(selected, node)
+		if m.health[node] {
+			healthyNodes = append(healthyNodes, node)
 		}
 
-		if len(selected) == count {
+		if len(healthyNodes) == count {
 			break
 		}
 	}
 
-	return selected
+	return healthyNodes
 }
 
-// Recover data on a node that has come back online.
+// Restore missing data when a node recovers.
 func (m *Manager) recoverNode(recoveredNode string) {
 	log.Println("Starting recovery for:", recoveredNode)
+	log.Println("Registered nodes:", m.nodes)
+	log.Println("Replication factor:", m.replicationFactor)
 
 	for _, sourceNode := range m.nodes {
 		if sourceNode == recoveredNode || !m.isHealthy(sourceNode) {
@@ -138,6 +141,8 @@ func (m *Manager) recoverNode(recoveredNode string) {
 		}
 
 		snapshotURL := "http://" + sourceNode + "/internal/snapshot"
+
+		log.Println("Fetching snapshot from:", sourceNode)
 
 		resp, err := m.client.Get(snapshotURL)
 		if err != nil {
@@ -155,12 +160,19 @@ func (m *Manager) recoverNode(recoveredNode string) {
 			continue
 		}
 
+		log.Printf("Snapshot from %s contains %d keys",
+			sourceNode, len(snapshot))
+
 		for key, value := range snapshot {
-			// Find the intended replica nodes for this key.
+			log.Println("Found key in snapshot:", key)
+
 			targetNodes := m.ring.GetNodes(
 				key,
 				m.replicationFactor,
 			)
+
+			log.Printf("Expected nodes for key %s: %v",
+				key, targetNodes)
 
 			shouldRecover := false
 
@@ -172,10 +184,11 @@ func (m *Manager) recoverNode(recoveredNode string) {
 			}
 
 			if !shouldRecover {
+				log.Println("Skipping key:", key,
+					"recovered node is not an owner")
 				continue
 			}
 
-			// Restore the key on the recovered node.
 			targetURL := "http://" + recoveredNode +
 				"/cache/" + url.PathEscape(key)
 
@@ -201,7 +214,11 @@ func (m *Manager) recoverNode(recoveredNode string) {
 
 			if restoreResp.StatusCode >= 200 &&
 				restoreResp.StatusCode < 300 {
-				log.Println("Recovered key:", key, "on", recoveredNode)
+				log.Println("Recovered key:", key,
+					"on", recoveredNode)
+			} else {
+				log.Println("Restore failed for key:", key,
+					"status:", restoreResp.StatusCode)
 			}
 		}
 	}
@@ -209,7 +226,6 @@ func (m *Manager) recoverNode(recoveredNode string) {
 	log.Println("Recovery completed for:", recoveredNode)
 }
 
-// Main HTTP handler.
 func (m *Manager) Handler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -217,7 +233,8 @@ func (m *Manager) Handler() http.Handler {
 		key := strings.TrimPrefix(r.URL.Path, "/cache/")
 
 		if key == "" {
-			http.Error(w, "Key is required", http.StatusBadRequest)
+			http.Error(w, "Key is required",
+				http.StatusBadRequest)
 			return
 		}
 
@@ -289,7 +306,8 @@ func (m *Manager) Handler() http.Handler {
 
 				resp.Body.Close()
 
-				if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				if resp.StatusCode < 200 ||
+					resp.StatusCode >= 300 {
 					http.Error(w, "Cache node write failed",
 						http.StatusBadGateway)
 					return
@@ -351,11 +369,12 @@ func (m *Manager) Handler() http.Handler {
 				return
 			}
 
-			http.Error(w, "Key not found", http.StatusNotFound)
+			http.Error(w, "Key not found",
+				http.StatusNotFound)
 			return
 		}
 
-		// DELETE: remove from all selected replicas.
+		// DELETE: remove from selected replicas.
 		for _, node := range selectedNodes {
 			target := "http://" + node +
 				"/cache/" + url.PathEscape(key)
@@ -383,7 +402,8 @@ func (m *Manager) Handler() http.Handler {
 
 			resp.Body.Close()
 
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if resp.StatusCode < 200 ||
+				resp.StatusCode >= 300 {
 				http.Error(w, "Cache node delete failed",
 					http.StatusBadGateway)
 				return
