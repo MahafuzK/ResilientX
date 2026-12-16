@@ -7,9 +7,12 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"resilientx/internal/cache"
 )
 
 type Manager struct {
@@ -20,6 +23,10 @@ type Manager struct {
 
 	healthMu sync.RWMutex
 	health   map[string]bool
+
+	// Tracks versions assigned by this manager.
+	versionMu sync.Mutex
+	versions  map[string]uint64
 }
 
 func NewManager(nodes []string, replicas int) *Manager {
@@ -44,12 +51,16 @@ func NewManager(nodes []string, replicas int) *Manager {
 		client: &http.Client{
 			Timeout: 2 * time.Second,
 		},
-		health: make(map[string]bool),
+		health:   make(map[string]bool),
+		versions: make(map[string]uint64),
 	}
 
 	for _, node := range nodes {
 		m.health[node] = true
 	}
+
+	// Load existing versions before accepting requests.
+	m.initializeVersions()
 
 	go m.startHealthChecks()
 
@@ -61,6 +72,56 @@ func (m *Manager) isHealthy(node string) bool {
 	defer m.healthMu.RUnlock()
 
 	return m.health[node]
+}
+
+// Assign the next version for a key.
+// Caller must hold versionMu.
+func (m *Manager) nextVersion(key string) uint64 {
+	m.versions[key]++
+	return m.versions[key]
+}
+
+// Update the manager's version counter if a newer version is observed.
+func (m *Manager) updateVersion(key string, version uint64) {
+	m.versionMu.Lock()
+	defer m.versionMu.Unlock()
+
+	if version > m.versions[key] {
+		m.versions[key] = version
+	}
+}
+
+// Initialize version counters from existing cache nodes.
+func (m *Manager) initializeVersions() {
+	log.Println("Initializing version counters...")
+
+	for _, node := range m.nodes {
+		snapshotURL := "http://" + node + "/internal/snapshot"
+
+		resp, err := m.client.Get(snapshotURL)
+		if err != nil {
+			log.Println("Could not fetch snapshot from:", node, err)
+			continue
+		}
+
+		var snapshot map[string]cache.Entry
+
+		err = json.NewDecoder(resp.Body).Decode(&snapshot)
+		resp.Body.Close()
+
+		if err != nil {
+			log.Println("Snapshot decoding failed on:", node, err)
+			continue
+		}
+
+		for key, entry := range snapshot {
+			m.updateVersion(key, entry.Version)
+		}
+
+		log.Printf("Loaded %d entries from %s", len(snapshot), node)
+	}
+
+	log.Println("Version initialization completed")
 }
 
 // Periodic health monitoring.
@@ -129,11 +190,52 @@ func (m *Manager) getHealthyNodes(key string, count int) []string {
 	return healthyNodes
 }
 
+// Send a versioned entry to a cache node.
+func (m *Manager) sendEntry(
+	node string,
+	key string,
+	entry cache.Entry,
+) error {
+	target := "http://" + node + "/cache/" + url.PathEscape(key)
+
+	method := http.MethodPut
+	if entry.Deleted {
+		method = http.MethodDelete
+	}
+
+	req, err := http.NewRequest(
+		method,
+		target,
+		strings.NewReader(entry.Value),
+	)
+	if err != nil {
+		return err
+	}
+
+	req.Header.Set(
+		"X-Cache-Version",
+		strconv.FormatUint(entry.Version, 10),
+	)
+
+	resp, err := m.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("node returned status %d", resp.StatusCode)
+	}
+
+	return nil
+}
+
 // Restore missing data when a node recovers.
 func (m *Manager) recoverNode(recoveredNode string) {
 	log.Println("Starting recovery for:", recoveredNode)
-	log.Println("Registered nodes:", m.nodes)
-	log.Println("Replication factor:", m.replicationFactor)
+
+	// Collect the newest version of each key from healthy nodes.
+	latestEntries := make(map[string]cache.Entry)
 
 	for _, sourceNode := range m.nodes {
 		if sourceNode == recoveredNode || !m.isHealthy(sourceNode) {
@@ -150,7 +252,7 @@ func (m *Manager) recoverNode(recoveredNode string) {
 			continue
 		}
 
-		var snapshot map[string]string
+		var snapshot map[string]cache.Entry
 
 		err = json.NewDecoder(resp.Body).Decode(&snapshot)
 		resp.Body.Close()
@@ -160,67 +262,55 @@ func (m *Manager) recoverNode(recoveredNode string) {
 			continue
 		}
 
-		log.Printf("Snapshot from %s contains %d keys",
+		log.Printf("Snapshot from %s contains %d entries",
 			sourceNode, len(snapshot))
 
-		for key, value := range snapshot {
-			log.Println("Found key in snapshot:", key)
+		for key, entry := range snapshot {
+			current, exists := latestEntries[key]
 
-			targetNodes := m.ring.GetNodes(
-				key,
-				m.replicationFactor,
-			)
-
-			log.Printf("Expected nodes for key %s: %v",
-				key, targetNodes)
-
-			shouldRecover := false
-
-			for _, node := range targetNodes {
-				if node == recoveredNode {
-					shouldRecover = true
-					break
-				}
-			}
-
-			if !shouldRecover {
-				log.Println("Skipping key:", key,
-					"recovered node is not an owner")
-				continue
-			}
-
-			targetURL := "http://" + recoveredNode +
-				"/cache/" + url.PathEscape(key)
-
-			req, err := http.NewRequest(
-				http.MethodPut,
-				targetURL,
-				strings.NewReader(value),
-			)
-
-			if err != nil {
-				log.Println("Recovery request failed:", err)
-				continue
-			}
-
-			restoreResp, err := m.client.Do(req)
-
-			if err != nil {
-				log.Println("Could not restore key:", key, err)
-				continue
-			}
-
-			restoreResp.Body.Close()
-
-			if restoreResp.StatusCode >= 200 &&
-				restoreResp.StatusCode < 300 {
-				log.Println("Recovered key:", key,
-					"on", recoveredNode)
-			} else {
-				log.Println("Restore failed for key:", key,
-					"status:", restoreResp.StatusCode)
+			if !exists || entry.Version > current.Version {
+				latestEntries[key] = entry
 			}
 		}
+	}
+
+	// Restore only keys owned by the recovered node.
+	for key, entry := range latestEntries {
+		targetNodes := m.ring.GetNodes(
+			key,
+			m.replicationFactor,
+		)
+
+		shouldRecover := false
+
+		for _, node := range targetNodes {
+			if node == recoveredNode {
+				shouldRecover = true
+				break
+			}
+		}
+
+		if !shouldRecover {
+			continue
+		}
+
+		log.Printf(
+			"Restoring key %s with version %d (deleted: %t)",
+			key,
+			entry.Version,
+			entry.Deleted,
+		)
+
+		// Keep the manager's version counter up to date.
+		m.updateVersion(key, entry.Version)
+
+		err := m.sendEntry(recoveredNode, key, entry)
+		if err != nil {
+			log.Println("Recovery failed for:", key, err)
+			continue
+		}
+
+		log.Println("Recovered key:", key, "on", recoveredNode)
 	}
 
 	log.Println("Recovery completed for:", recoveredNode)
@@ -257,20 +347,31 @@ func (m *Manager) Handler() http.Handler {
 			return
 		}
 
-		if r.Method == http.MethodPut &&
-			len(selectedNodes) < m.replicationFactor {
-			http.Error(w, "Not enough healthy nodes for replication",
-				http.StatusServiceUnavailable)
-			return
-		}
-
-		// PUT: write to primary and replicas.
+		// PUT: Assign one version and replicate it everywhere.
 		if r.Method == http.MethodPut {
+			if len(selectedNodes) < m.replicationFactor {
+				http.Error(w, "Not enough healthy nodes for replication",
+					http.StatusServiceUnavailable)
+				return
+			}
+
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				http.Error(w, "Invalid request body",
 					http.StatusBadRequest)
 				return
+			}
+
+			// Serialize version assignment and replication.
+			m.versionMu.Lock()
+			defer m.versionMu.Unlock()
+
+			version := m.nextVersion(key)
+
+			entry := cache.Entry{
+				Value:   string(body),
+				Version: version,
+				Deleted: false,
 			}
 
 			for i, node := range selectedNodes {
@@ -279,36 +380,17 @@ func (m *Manager) Handler() http.Handler {
 					role = "Primary"
 				}
 
-				log.Printf("Writing to %s node: %s", role, node)
-
-				target := "http://" + node +
-					"/cache/" + url.PathEscape(key)
-
-				req, err := http.NewRequestWithContext(
-					r.Context(),
-					http.MethodPut,
-					target,
-					strings.NewReader(string(body)),
+				log.Printf(
+					"Writing version %d to %s node: %s",
+					version,
+					role,
+					node,
 				)
 
+				err := m.sendEntry(node, key, entry)
 				if err != nil {
-					http.Error(w, "Request creation failed",
-						http.StatusInternalServerError)
-					return
-				}
-
-				resp, err := m.client.Do(req)
-				if err != nil {
-					http.Error(w, fmt.Sprintf("Node unavailable: %v", err),
-						http.StatusBadGateway)
-					return
-				}
-
-				resp.Body.Close()
-
-				if resp.StatusCode < 200 ||
-					resp.StatusCode >= 300 {
-					http.Error(w, "Cache node write failed",
+					http.Error(w,
+						fmt.Sprintf("Write failed on %s: %v", node, err),
 						http.StatusBadGateway)
 					return
 				}
@@ -318,7 +400,7 @@ func (m *Manager) Handler() http.Handler {
 			return
 		}
 
-		// GET: try primary, then replicas.
+		// GET: Try primary, then replicas.
 		if r.Method == http.MethodGet {
 			var lastErr error
 
@@ -374,37 +456,26 @@ func (m *Manager) Handler() http.Handler {
 			return
 		}
 
-		// DELETE: remove from selected replicas.
+		// DELETE: Replicate a versioned tombstone.
+		m.versionMu.Lock()
+		defer m.versionMu.Unlock()
+
+		version := m.nextVersion(key)
+
+		entry := cache.Entry{
+			Value:   "",
+			Version: version,
+			Deleted: true,
+		}
+
 		for _, node := range selectedNodes {
-			target := "http://" + node +
-				"/cache/" + url.PathEscape(key)
+			log.Printf("Deleting key %s with version %d on %s",
+				key, version, node)
 
-			req, err := http.NewRequestWithContext(
-				r.Context(),
-				http.MethodDelete,
-				target,
-				nil,
-			)
-
+			err := m.sendEntry(node, key, entry)
 			if err != nil {
-				http.Error(w, "Request creation failed",
-					http.StatusInternalServerError)
-				return
-			}
-
-			resp, err := m.client.Do(req)
-
-			if err != nil {
-				http.Error(w, fmt.Sprintf("Delete failed on %s: %v", node, err),
-					http.StatusBadGateway)
-				return
-			}
-
-			resp.Body.Close()
-
-			if resp.StatusCode < 200 ||
-				resp.StatusCode >= 300 {
-				http.Error(w, "Cache node delete failed",
+				http.Error(w,
+					fmt.Sprintf("Delete failed on %s: %v", node, err),
 					http.StatusBadGateway)
 				return
 			}
