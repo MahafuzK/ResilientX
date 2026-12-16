@@ -17,7 +17,7 @@ func main() {
 	}
 
 	// Create cluster manager
-	manager := cluster.NewManager(nodes, 1000)
+	manager := cluster.NewManager(nodes, 2)
 
 	// Start manager server
 	log.Println("ResilientX Cluster Manager running on port 9000")
