@@ -449,4 +449,4 @@ The following are current implementation boundaries, not features that this READ
 
 ## License
 
-No license has been selected for this repository yet. Add a `LICENSE` file and update this section if you decide to publish the project under an open-source license.
+No license has been selected for this repository yet.
