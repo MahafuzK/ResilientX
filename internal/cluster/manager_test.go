@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,16 +12,42 @@ import (
 
 	"resilientx/internal/api"
 	"resilientx/internal/cache"
+	"resilientx/internal/storage"
 )
 
+// Create a MySQL connection for each test.
+func newTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+
+	db, err := storage.NewMySQL()
+	if err != nil {
+		t.Fatalf("Failed to connect to MySQL: %v", err)
+	}
+
+	_, err = db.Exec("DELETE FROM cache_entries")
+	if err != nil {
+		db.Close()
+		t.Fatalf("Failed to clear test database: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_, _ = db.Exec("DELETE FROM cache_entries")
+		db.Close()
+	})
+
+	return db
+}
+
 func TestManagerReplicatedPutAndGet(t *testing.T) {
+	db := newTestDB(t)
+
 	cache1 := cache.NewCache()
 	cache2 := cache.NewCache()
 
-	server1 := httptest.NewServer(api.NewHandler(cache1))
+	server1 := httptest.NewServer(api.NewHandler(cache1, db))
 	defer server1.Close()
 
-	server2 := httptest.NewServer(api.NewHandler(cache2))
+	server2 := httptest.NewServer(api.NewHandler(cache2, db))
 	defer server2.Close()
 
 	nodes := []string{
@@ -50,7 +77,7 @@ func TestManagerReplicatedPutAndGet(t *testing.T) {
 	managerServer := httptest.NewServer(manager.Handler())
 	defer managerServer.Close()
 
-	// 1. PUT a value through the manager.
+	// PUT a value through the manager.
 	putRequest := httptest.NewRequest(
 		http.MethodPut,
 		"/cache/user1",
@@ -61,14 +88,11 @@ func TestManagerReplicatedPutAndGet(t *testing.T) {
 	managerServer.Config.Handler.ServeHTTP(putResponse, putRequest)
 
 	if putResponse.Code != http.StatusNoContent {
-		t.Fatalf(
-			"PUT failed: expected status %d, got %d",
-			http.StatusNoContent,
-			putResponse.Code,
-		)
+		t.Fatalf("PUT failed: expected status %d, got %d",
+			http.StatusNoContent, putResponse.Code)
 	}
 
-	// 2. Verify both nodes contain the same versioned entry.
+	// Verify both nodes contain the same versioned entry.
 	for i, server := range []*httptest.Server{server1, server2} {
 		resp, err := server.Client().Get(
 			server.URL + "/internal/snapshot",
@@ -91,19 +115,13 @@ func TestManagerReplicatedPutAndGet(t *testing.T) {
 		}
 
 		if entry.Value != "ResilientX" {
-			t.Errorf(
-				"Node %d: expected value ResilientX, got %s",
-				i+1,
-				entry.Value,
-			)
+			t.Errorf("Node %d: expected ResilientX, got %s",
+				i+1, entry.Value)
 		}
 
 		if entry.Version != 1 {
-			t.Errorf(
-				"Node %d: expected version 1, got %d",
-				i+1,
-				entry.Version,
-			)
+			t.Errorf("Node %d: expected version 1, got %d",
+				i+1, entry.Version)
 		}
 
 		if entry.Deleted {
@@ -111,7 +129,7 @@ func TestManagerReplicatedPutAndGet(t *testing.T) {
 		}
 	}
 
-	// 3. GET the value through the manager.
+	// GET the value through the manager.
 	getRequest := httptest.NewRequest(
 		http.MethodGet,
 		"/cache/user1",
@@ -122,11 +140,8 @@ func TestManagerReplicatedPutAndGet(t *testing.T) {
 	managerServer.Config.Handler.ServeHTTP(getResponse, getRequest)
 
 	if getResponse.Code != http.StatusOK {
-		t.Fatalf(
-			"GET failed: expected status %d, got %d",
-			http.StatusOK,
-			getResponse.Code,
-		)
+		t.Fatalf("GET failed: expected status %d, got %d",
+			http.StatusOK, getResponse.Code)
 	}
 
 	body, err := io.ReadAll(getResponse.Body)
@@ -140,13 +155,15 @@ func TestManagerReplicatedPutAndGet(t *testing.T) {
 }
 
 func TestManagerGETFailover(t *testing.T) {
+	db := newTestDB(t)
+
 	cache1 := cache.NewCache()
 	cache2 := cache.NewCache()
 
-	server1 := httptest.NewServer(api.NewHandler(cache1))
+	server1 := httptest.NewServer(api.NewHandler(cache1, db))
 	defer server1.Close()
 
-	server2 := httptest.NewServer(api.NewHandler(cache2))
+	server2 := httptest.NewServer(api.NewHandler(cache2, db))
 	defer server2.Close()
 
 	nodes := []string{
@@ -218,11 +235,8 @@ func TestManagerGETFailover(t *testing.T) {
 	managerServer.Config.Handler.ServeHTTP(getResponse, getRequest)
 
 	if getResponse.Code != http.StatusOK {
-		t.Fatalf(
-			"GET failover failed: expected status %d, got %d",
-			http.StatusOK,
-			getResponse.Code,
-		)
+		t.Fatalf("GET failover failed: expected status %d, got %d",
+			http.StatusOK, getResponse.Code)
 	}
 
 	body, err := io.ReadAll(getResponse.Body)
@@ -238,13 +252,15 @@ func TestManagerGETFailover(t *testing.T) {
 }
 
 func TestManagerVersionedDelete(t *testing.T) {
+	db := newTestDB(t)
+
 	cache1 := cache.NewCache()
 	cache2 := cache.NewCache()
 
-	server1 := httptest.NewServer(api.NewHandler(cache1))
+	server1 := httptest.NewServer(api.NewHandler(cache1, db))
 	defer server1.Close()
 
-	server2 := httptest.NewServer(api.NewHandler(cache2))
+	server2 := httptest.NewServer(api.NewHandler(cache2, db))
 	defer server2.Close()
 
 	nodes := []string{
@@ -274,7 +290,7 @@ func TestManagerVersionedDelete(t *testing.T) {
 	managerServer := httptest.NewServer(manager.Handler())
 	defer managerServer.Close()
 
-	// 1. Create a key.
+	// Create a key.
 	putRequest := httptest.NewRequest(
 		http.MethodPut,
 		"/cache/user1",
@@ -288,7 +304,7 @@ func TestManagerVersionedDelete(t *testing.T) {
 		t.Fatalf("PUT failed: got status %d", putResponse.Code)
 	}
 
-	// 2. Delete the key.
+	// Delete the key.
 	deleteRequest := httptest.NewRequest(
 		http.MethodDelete,
 		"/cache/user1",
@@ -302,7 +318,7 @@ func TestManagerVersionedDelete(t *testing.T) {
 		t.Fatalf("DELETE failed: got status %d", deleteResponse.Code)
 	}
 
-	// 3. Verify tombstone on both nodes.
+	// Verify tombstone on both nodes.
 	for i, server := range []*httptest.Server{server1, server2} {
 		resp, err := server.Client().Get(
 			server.URL + "/internal/snapshot",
@@ -325,11 +341,8 @@ func TestManagerVersionedDelete(t *testing.T) {
 		}
 
 		if entry.Version != 2 {
-			t.Errorf(
-				"Node %d: expected tombstone version 2, got %d",
-				i+1,
-				entry.Version,
-			)
+			t.Errorf("Node %d: expected tombstone version 2, got %d",
+				i+1, entry.Version)
 		}
 
 		if !entry.Deleted {
@@ -337,7 +350,7 @@ func TestManagerVersionedDelete(t *testing.T) {
 		}
 	}
 
-	// 4. GET must return 404.
+	// GET must return 404.
 	getRequest := httptest.NewRequest(
 		http.MethodGet,
 		"/cache/user1",
@@ -348,13 +361,14 @@ func TestManagerVersionedDelete(t *testing.T) {
 	managerServer.Config.Handler.ServeHTTP(getResponse, getRequest)
 
 	if getResponse.Code != http.StatusNotFound {
-		t.Errorf(
-			"Expected GET status 404 after deletion, got %d",
-			getResponse.Code,
-		)
+		t.Errorf("Expected GET status 404 after deletion, got %d",
+			getResponse.Code)
 	}
 }
+
 func TestManagerTombstoneRecovery(t *testing.T) {
+	db := newTestDB(t)
+
 	// Create three independent cache nodes.
 	caches := []*cache.Cache{
 		cache.NewCache(),
@@ -372,7 +386,7 @@ func TestManagerTombstoneRecovery(t *testing.T) {
 		// This allows us to simulate a node restart.
 		servers[i] = httptest.NewServer(http.HandlerFunc(
 			func(w http.ResponseWriter, r *http.Request) {
-				api.NewHandler(caches[index]).ServeHTTP(w, r)
+				api.NewHandler(caches[index], db).ServeHTTP(w, r)
 			},
 		))
 		defer servers[i].Close()
@@ -404,7 +418,7 @@ func TestManagerTombstoneRecovery(t *testing.T) {
 	managerServer := httptest.NewServer(manager.Handler())
 	defer managerServer.Close()
 
-	// 1. Create a value.
+	// Create a value.
 	putRequest := httptest.NewRequest(
 		http.MethodPut,
 		"/cache/user1",
@@ -418,7 +432,7 @@ func TestManagerTombstoneRecovery(t *testing.T) {
 		t.Fatalf("PUT failed: got status %d", putResponse.Code)
 	}
 
-	// 2. Delete the value, creating version 2 tombstones.
+	// Delete the value, creating version 2 tombstones.
 	deleteRequest := httptest.NewRequest(
 		http.MethodDelete,
 		"/cache/user1",
@@ -432,7 +446,7 @@ func TestManagerTombstoneRecovery(t *testing.T) {
 		t.Fatalf("DELETE failed: got status %d", deleteResponse.Code)
 	}
 
-	// 3. Identify the two replica nodes.
+	// Identify the two replica nodes.
 	selectedNodes := manager.getHealthyNodes("user1", 2)
 
 	if len(selectedNodes) != 2 {
@@ -441,7 +455,7 @@ func TestManagerTombstoneRecovery(t *testing.T) {
 
 	recoveredNode := selectedNodes[0]
 
-	var recoveredIndex int = -1
+	recoveredIndex := -1
 
 	for i, node := range nodes {
 		if node == recoveredNode {
@@ -454,18 +468,17 @@ func TestManagerTombstoneRecovery(t *testing.T) {
 		t.Fatal("Could not find recovered node")
 	}
 
-	// 4. Simulate a restart by replacing its cache entirely.
+	// Simulate a restart by replacing its cache entirely.
 	caches[recoveredIndex] = cache.NewCache()
 
-	// Confirm the restarted node is empty.
 	if len(caches[recoveredIndex].GetAll()) != 0 {
 		t.Fatal("Expected empty cache after restart")
 	}
 
-	// 5. Trigger recovery from the surviving replica.
+	// Trigger recovery from the surviving replica.
 	manager.recoverNode(recoveredNode)
 
-	// 6. Read the recovered node's snapshot.
+	// Read the recovered node's snapshot.
 	resp, err := servers[recoveredIndex].Client().Get(
 		servers[recoveredIndex].URL + "/internal/snapshot",
 	)
@@ -483,7 +496,7 @@ func TestManagerTombstoneRecovery(t *testing.T) {
 		t.Fatalf("Snapshot decoding failed: %v", err)
 	}
 
-	// 7. Verify the original tombstone was restored.
+	// Verify the original tombstone was restored.
 	entry, exists := snapshot["user1"]
 
 	if !exists {
@@ -509,10 +522,12 @@ func TestManagerTombstoneRecovery(t *testing.T) {
 }
 
 func TestManagerRateLimitHTTP429(t *testing.T) {
+	db := newTestDB(t)
+
 	// Create a cache node.
 	cacheNode := cache.NewCache()
 
-	nodeServer := httptest.NewServer(api.NewHandler(cacheNode))
+	nodeServer := httptest.NewServer(api.NewHandler(cacheNode, db))
 	defer nodeServer.Close()
 
 	node := strings.TrimPrefix(nodeServer.URL, "http://")
@@ -548,11 +563,8 @@ func TestManagerRateLimitHTTP429(t *testing.T) {
 		handler.ServeHTTP(resp, req)
 
 		if resp.Code != http.StatusNotFound {
-			t.Fatalf(
-				"Request %d: expected status 404, got %d",
-				i,
-				resp.Code,
-			)
+			t.Fatalf("Request %d: expected status 404, got %d",
+				i, resp.Code)
 		}
 	}
 
@@ -567,9 +579,6 @@ func TestManagerRateLimitHTTP429(t *testing.T) {
 	handler.ServeHTTP(resp, req)
 
 	if resp.Code != http.StatusTooManyRequests {
-		t.Errorf(
-			"Expected HTTP 429, got %d",
-			resp.Code,
-		)
+		t.Errorf("Expected HTTP 429, got %d", resp.Code)
 	}
 }
