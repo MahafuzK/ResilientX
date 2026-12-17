@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"resilientx/internal/cache"
+	ratelimiter "resilientx/internal/rate_limiter"
 )
 
 type Manager struct {
@@ -27,6 +29,10 @@ type Manager struct {
 	// Tracks versions assigned by this manager.
 	versionMu sync.Mutex
 	versions  map[string]uint64
+
+	// Rate limiting: one bucket per client IP.
+	rateLimitMu  sync.Mutex
+	rateLimiters map[string]*ratelimiter.TokenBucket
 }
 
 func NewManager(nodes []string, replicas int) *Manager {
@@ -51,8 +57,9 @@ func NewManager(nodes []string, replicas int) *Manager {
 		client: &http.Client{
 			Timeout: 2 * time.Second,
 		},
-		health:   make(map[string]bool),
-		versions: make(map[string]uint64),
+		health:       make(map[string]bool),
+		versions:     make(map[string]uint64),
+		rateLimiters: make(map[string]*ratelimiter.TokenBucket),
 	}
 
 	for _, node := range nodes {
@@ -188,6 +195,34 @@ func (m *Manager) getHealthyNodes(key string, count int) []string {
 	}
 
 	return healthyNodes
+}
+
+// Allow or reject a request based on the client's IP.
+
+func (m *Manager) allowRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+
+	if err != nil {
+		host = r.RemoteAddr
+	}
+
+	m.rateLimitMu.Lock()
+
+	// Initialize the map if it is nil.
+	if m.rateLimiters == nil {
+		m.rateLimiters = make(map[string]*ratelimiter.TokenBucket)
+	}
+
+	limiter, exists := m.rateLimiters[host]
+
+	if !exists {
+		limiter = ratelimiter.NewTokenBucket(10, 2)
+		m.rateLimiters[host] = limiter
+	}
+
+	m.rateLimitMu.Unlock()
+
+	return limiter.Allow()
 }
 
 // Send a versioned entry to a cache node.
@@ -333,6 +368,13 @@ func (m *Manager) Handler() http.Handler {
 			r.Method != http.MethodDelete {
 			http.Error(w, "Method not allowed",
 				http.StatusMethodNotAllowed)
+			return
+		}
+
+		// Apply rate limiting before processing cache operations.
+		if !m.allowRequest(r) {
+			http.Error(w, "Too many requests",
+				http.StatusTooManyRequests)
 			return
 		}
 

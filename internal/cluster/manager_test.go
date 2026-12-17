@@ -507,3 +507,69 @@ func TestManagerTombstoneRecovery(t *testing.T) {
 
 	t.Log("Successfully recovered deletion tombstone")
 }
+
+func TestManagerRateLimitHTTP429(t *testing.T) {
+	// Create a cache node.
+	cacheNode := cache.NewCache()
+
+	nodeServer := httptest.NewServer(api.NewHandler(cacheNode))
+	defer nodeServer.Close()
+
+	node := strings.TrimPrefix(nodeServer.URL, "http://")
+
+	// Create the manager.
+	ring := NewHashRing(1000)
+	ring.AddNode(node)
+
+	manager := &Manager{
+		ring:              ring,
+		nodes:             []string{node},
+		replicationFactor: 1,
+		client: &http.Client{
+			Timeout: 2 * time.Second,
+		},
+		health: map[string]bool{
+			node: true,
+		},
+		versions: make(map[string]uint64),
+	}
+
+	handler := manager.Handler()
+
+	// Send 10 requests from the same client IP.
+	for i := 1; i <= 10; i++ {
+		req := httptest.NewRequest(
+			http.MethodGet,
+			"/cache/test",
+			nil,
+		)
+
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+
+		if resp.Code != http.StatusNotFound {
+			t.Fatalf(
+				"Request %d: expected status 404, got %d",
+				i,
+				resp.Code,
+			)
+		}
+	}
+
+	// The 11th request should be rejected.
+	req := httptest.NewRequest(
+		http.MethodGet,
+		"/cache/test",
+		nil,
+	)
+
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+
+	if resp.Code != http.StatusTooManyRequests {
+		t.Errorf(
+			"Expected HTTP 429, got %d",
+			resp.Code,
+		)
+	}
+}
