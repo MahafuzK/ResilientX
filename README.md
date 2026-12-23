@@ -6,8 +6,6 @@ ResilientX is a distributed in-memory caching system built to explore core distr
 
 The system uses a Go-based cluster manager to route client requests across three cache nodes. Each node maintains its own in-memory cache, while all nodes connect to a central MySQL database for persistence.
 
-> **Project status:** Core cache, replication, recovery, rate-limiting, and MySQL integration are implemented. The project has been demonstrated locally on three cache nodes. Concurrency/failure edge-case coverage and formal performance benchmarks are not claimed as complete in this README.
-
 ---
 
 ## Contents
